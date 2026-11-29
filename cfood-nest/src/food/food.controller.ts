@@ -1,4 +1,4 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Body, Controller, Post, Get } from '@nestjs/common';
 import { FoodService } from './food.service.js';
 import { userDto } from '../users/dto/tab.dto.js';
 
@@ -10,5 +10,10 @@ export class FoodController {
     const result = await this.foodService.registerFood(dto)
 
     return { ...result }
+  }
+
+  @Get('status')
+  async getStatus() {
+    return this.foodService.getServiceStatus()
   }
 }
