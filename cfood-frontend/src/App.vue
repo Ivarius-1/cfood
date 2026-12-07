@@ -90,31 +90,98 @@ let clockTimer: ReturnType<typeof setInterval> | undefined;
 let healthTimer: ReturnType<typeof setInterval> | undefined;
 let serviceTimer: ReturnType<typeof setInterval> | undefined;
 let audioContext: AudioContext | undefined;
+let lastClosedSignalAt = 0
 let scanning = false;
 let serviceRequestInProgress = false;
 let isMounted = false;
 
 // Подготавливаем аудио на реальном вводе клавиатуры — браузер может блокировать
 // автоматическое воспроизведение до пользовательского действия.
-function prepareAudio() {
+type SoundKind = 'accepted' | 'rejected' | 'uncertain';
+
+function getAudioContext(): AudioContext | null {
   try {
-    audioContext ||= new AudioContext();
-    if (audioContext.state === 'suspended') void audioContext.resume();
-  } catch { /* Звук необязателен */ }
+    if (!audioContext) {
+      audioContext = new AudioContext();
+    }
+    if (audioContext.state === 'suspended') {
+      void audioContext.resume().catch(() => undefined);
+    }
+    return audioContext;
+  } catch {
+    return null;
+  }
 }
-function beep(ok: boolean) {
-  if (!audioContext || audioContext.state !== 'running') return;
-  const oscillator = audioContext.createOscillator();
-  const gain = audioContext.createGain();
-  oscillator.type = 'sine';
-  oscillator.frequency.value = ok ? 780 : 240;
-  gain.gain.setValueAtTime(0.0001, audioContext.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.09, audioContext.currentTime + 0.015);
-  gain.gain.exponentialRampToValueAtTime(0.0001, audioContext.currentTime + 0.18);
-  oscillator.connect(gain).connect(audioContext.destination);
-  oscillator.start();
-  oscillator.stop(audioContext.currentTime + 0.2);
+
+function prepareAudio() {
+  getAudioContext();
 }
+
+async function playSound(kind: SoundKind) {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  // Ждём пробуждения контекста, если он ещё suspended
+  if (ctx.state === 'suspended') {
+    try {
+      await ctx.resume();
+    } catch {
+      return;
+    }
+  }
+
+  if (ctx.state !== 'running') return;
+
+  function tone(
+    offset: number,
+    duration: number,
+    frequency: number,
+    volume: number,
+    wave: OscillatorType
+  ) {
+    if (!ctx) return;
+    const start = ctx.currentTime + 0.015 + offset;
+    const fadeOutStart = Math.max(start + 0.015, start + duration - 0.03);
+
+    const oscillator = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    oscillator.type = wave;
+    oscillator.frequency.setValueAtTime(frequency, start);
+
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(volume, start + 0.012);
+    gain.gain.setValueAtTime(volume, fadeOutStart);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+
+    oscillator.connect(gain);
+    gain.connect(ctx.destination);
+
+    oscillator.start(start);
+    oscillator.stop(start + duration + 0.01);
+  }
+
+  try {
+    switch (kind) {
+      case 'accepted':
+        tone(0, 0.10, 880, 0.25, 'sine');
+        tone(0.16, 0.13, 1175, 0.30, 'sine');
+        break;
+      case 'rejected':
+        tone(0, 0.17, 350, 0.30, 'triangle');
+        tone(0.23, 0.20, 260, 0.35, 'triangle');
+        break;
+      case 'uncertain':
+        tone(0, 0.10, 540, 0.25, 'sine');
+        tone(0.16, 0.10, 540, 0.25, 'sine');
+        tone(0.32, 0.10, 540, 0.25, 'sine');
+        break;
+    }
+  } catch {
+    // Игнорируем ошибки воспроизведения
+  }
+}
+
 
 // Не затираем сообщения об успехе или ошибке фоновым опросом расписания.
 function syncIdleScreen() {
@@ -200,7 +267,7 @@ async function register(tabnum: string) {
   if (!/^\d{1,32}$/.test(cleaned)) {
     phase.value = 'error';
     statusDetail.value = 'Некорректный номер карты';
-    beep(false);
+    playSound('rejected');
     scheduleIdle();
     return;
   }
@@ -220,7 +287,7 @@ async function register(tabnum: string) {
       response = await fetch(`${API_URL}/food/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tabnum: cleaned }),
+        body: JSON.stringify({ cardNumber: cleaned }),
         signal: controller.signal,
       });
     } finally { clearTimeout(timeout); }
@@ -229,12 +296,12 @@ async function register(tabnum: string) {
       serviceState.value = 'closed';
       activePeriod.value = null;
       phase.value = 'closed';
-      beep(false);
+      playSound('rejected');
       return;
     }
     if (response.status === 404) {
       phase.value = 'not-found';
-      beep(false);
+      playSound('rejected');
       return;
     }
     if (!response.ok) {
@@ -243,7 +310,7 @@ async function register(tabnum: string) {
       if (response.status === 503) message = 'Сервер временно недоступен';
       phase.value = 'error';
       statusDetail.value = message;
-      beep(false);
+      playSound('rejected');
       return;
     }
     const data = await response.json() as RegisterResponse;
@@ -254,13 +321,13 @@ async function register(tabnum: string) {
     registeredAt.value = data.registeredAt ?? null;
     phase.value = 'success';
     health.value = 'online';
-    beep(true);
+    playSound('accepted');
   } catch {
     // Не знаем, выполнил ли сервер COMMIT до обрыва соединения.
     phase.value = 'unknown';
     statusDetail.value = 'Нет подтверждения от сервера. Не прикладывайте карту повторно без проверки.';
     void checkHealth();
-    beep(false);
+    playSound('uncertain');
   } finally {
     scanning = false;
     scheduleIdle();
@@ -271,7 +338,23 @@ function submitBuffer() {
   clearTimeout(scanTimer);
   const value = buffer;
   buffer = '';
-  if (value && serviceState.value === 'open') void register(value);
+  if (serviceState.value !== 'open') {
+    const time = Date.now()
+
+    if(time - lastClosedSignalAt > 800) {
+      playSound(
+        serviceState.value === 'closed'
+        ? 'rejected'
+        : 'uncertain',
+      )
+      lastClosedSignalAt = time
+    }
+
+    syncIdleScreen()
+    return
+  }
+
+  void register(value)
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -291,15 +374,14 @@ function onKeydown(event: KeyboardEvent) {
   if (!/^\d$/.test(event.key)) return;
   event.preventDefault();
   // Не принимаем сканирование при закрытом/неизвестном расписании.
-  if (serviceState.value !== 'open' || scanning) {
-    buffer = '';
-    clearTimeout(scanTimer);
-    return;
+  if (scanning) {
+    buffer = ''
+    clearTimeout(scanTimer)
+    return
   }
   const time = performance.now();
   if (time - lastKeyTime > 400) buffer = '';
   lastKeyTime = time;
-  if (scanning) return;
   buffer += event.key;
   clearTimeout(scanTimer);
   // Без Enter завершаем только сканирование ожидаемой длины.

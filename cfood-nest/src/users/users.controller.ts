@@ -1,6 +1,6 @@
 import { Controller, Post, Body, HttpException, HttpStatus} from '@nestjs/common';
 import { UsersService } from './users.service.js';
-import { userDto } from './dto/tab.dto.js';
+import { userDto } from './dto/cardId.dto.js';
 
 @Controller('users')
 export class UsersController {

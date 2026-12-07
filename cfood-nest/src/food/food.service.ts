@@ -1,6 +1,6 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 import { FirebirdService } from '../database/firebird/firebird.service.js';
-import { userDto } from '../users/dto/tab.dto.js';
+import { userDto } from '../users/dto/cardId.dto.js';
 import { UsersService } from '../users/users.service.js';
 
 interface FoodPeriod {

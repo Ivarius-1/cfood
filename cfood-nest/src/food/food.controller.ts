@@ -1,6 +1,6 @@
 import { Body, Controller, Post, Get } from '@nestjs/common';
 import { FoodService } from './food.service.js';
-import { userDto } from '../users/dto/tab.dto.js';
+import { userDto } from '../users/dto/cardId.dto.js';
 
 @Controller('food')
 export class FoodController {
