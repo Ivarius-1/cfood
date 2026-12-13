@@ -31,6 +31,7 @@ function createWindow() {
         height: 800,
         minWidth: 900,
         minHeight: 600,
+        icon: path.join(import.meta.dirname, 'build', 'icon.png'),
         autoHideMenuBar: true,
         backgroundColor: '#f2f6fd',
         webPreferences: {

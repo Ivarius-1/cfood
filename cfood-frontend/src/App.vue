@@ -34,6 +34,7 @@ const statusDetail = ref('');
 const registeredAt = ref<string | null>(null);
 const now = ref(new Date());
 const debugTabnum = ref('');
+const acceptedCount = ref(0);
 
 const clock = computed(() => new Intl.DateTimeFormat('ru-RU', {
   hour: '2-digit', minute: '2-digit', hour12: false,
@@ -121,7 +122,6 @@ async function playSound(kind: SoundKind) {
   const ctx = getAudioContext();
   if (!ctx) return;
 
-  // Ждём пробуждения контекста, если он ещё suspended
   if (ctx.state === 'suspended') {
     try {
       await ctx.resume();
@@ -321,9 +321,9 @@ async function register(tabnum: string) {
     registeredAt.value = data.registeredAt ?? null;
     phase.value = 'success';
     health.value = 'online';
+    acceptedCount.value += 1;
     playSound('accepted');
   } catch {
-    // Не знаем, выполнил ли сервер COMMIT до обрыва соединения.
     phase.value = 'unknown';
     statusDetail.value = 'Нет подтверждения от сервера. Не прикладывайте карту повторно без проверки.';
     void checkHealth();
@@ -417,6 +417,14 @@ onUnmounted(() => {
     <div class="corner-accent" aria-hidden="true"></div>
     <header class="topbar">
       <div class="brand-symbol" aria-label="Терминал питания"><Utensils :size="26" :stroke-width="2.5" /></div>
+      <div class="session-counter" role="status" aria-live="polite" aria-label="Количество зарегистрированных питаний">
+        <div class="session-counter-icon" aria-hidden="true"><CheckCircle2 :size="25" :stroke-width="2" /></div>
+        <div class="session-counter-label">
+          <span>Выдано питаний</span>
+          <small>с запуска терминала</small>
+        </div>
+        <strong class="session-counter-value">{{ acceptedCount }}</strong>
+      </div>
       <div class="connection" :class="health" role="status" aria-live="polite">
         <span class="status-dot" aria-hidden="true"></span>
         <span v-if="health === 'online'">Подключено к серверу</span>
