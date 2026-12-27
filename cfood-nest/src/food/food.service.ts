@@ -16,8 +16,12 @@ interface FoodPeriod {
 export class FoodService {
     constructor(
         private readonly firebird: FirebirdService,
-        private readonly users: UsersService
+        private readonly users: UsersService,
     ) {}
+
+    private readonly processingCards = new Set<string>()
+    private readonly lastSuccess = new Map<string, number>()
+    private readonly cooldownMs = 5000
 
     private timeToMinutes(value: string): number {
         const match = String(value).trim().match(
@@ -107,7 +111,7 @@ export class FoodService {
     };
     }
 
-    async registerFood(dto: userDto) {
+    private async registerFoodInternal(dto: userDto) {
         const user = await this.users.findOne(dto)
 
         if(!user){
@@ -122,6 +126,25 @@ export class FoodService {
             throw new HttpException('Сейчас питание не предоставляется', HttpStatus.FORBIDDEN)
         }
 
+        const recent = await this.firebird.query(
+            `
+            SELECT FIRST 1 DT
+            FROM FB_FOOD
+            WHERE TABNUM = ? 
+                AND DT >= DATEADD(-5 SECOND TO CURRENT_TIMESTAMP)
+            ORDER BY DT DESC
+            `,
+            [user.tabnum]
+        )
+
+        if (recent.length > 0) {
+            return {
+                success: false,
+                duplicate: true,
+                message: 'Питание уже зарегистрировано'
+            }
+        }
+
         await this.firebird.exectue(
             `INSERT INTO FB_FOOD (TABNUM, DT) VALUES (?, ?)`,
             [user.tabnum, registedAt]
@@ -132,6 +155,34 @@ export class FoodService {
             user,
             registedAt,
             period: serviceStatus.period
+        }
+    }
+
+    async registerFood(dto: userDto) {
+        const card = dto.cardNumber.trim().replace(/^0+/, '')
+        const now = Date.now()
+
+        if (
+            this.processingCards.has(card) ||
+            now - (this.lastSuccess.get(card) ?? -Infinity) < this.cooldownMs
+        ) {
+            return {
+                success: false,
+                duplicate: true,
+                message: 'Повторное счетине карты'
+            }
+        }
+
+        try {
+            const result = await this.registerFoodInternal(dto)
+
+            if (result.success) {
+                this.lastSuccess.set(card, Date.now())
+            }
+
+            return result
+        } finally {
+            this.processingCards.delete(card)
         }
     }
 }

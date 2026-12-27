@@ -13,8 +13,10 @@ interface User { fio: string; tabnum: string }
 interface MealPeriod { name: string; from: string; to: string }
 interface ServiceStatus { isOpen: boolean; period: MealPeriod | null }
 interface RegisterResponse {
-  success: boolean;
-  user: User;
+  success?: boolean;
+  duplicate?: boolean;
+  message?: string;
+  user?: User | null;
   registeredAt?: string;
   period?: MealPeriod | null;
 }
@@ -23,6 +25,9 @@ interface RegisterResponse {
 const API_URL = String(import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
 const CARD_LENGTH = Number(import.meta.env.VITE_SCAN_LENGTH || 10);
 const SCAN_PAUSE_MS = 180;
+// Одна и та же карта не должна запускать регистрацию чаще одного раза в 5 секунд.
+// Отсчёт начинается после окончания запроса, чтобы медленный ответ не снял защиту.
+const CARD_COOLDOWN_MS = 5000;
 const debugMode = new URLSearchParams(location.search).get('debug') === '1';
 
 const phase = ref<Phase>('unavailable');
@@ -34,6 +39,8 @@ const statusDetail = ref('');
 const registeredAt = ref<string | null>(null);
 const now = ref(new Date());
 const debugTabnum = ref('');
+// Количество подтверждённых регистраций за текущий запуск приложения.
+// В отличие от старого CFOOD не загружаем количество за весь день из БД.
 const acceptedCount = ref(0);
 
 const clock = computed(() => new Intl.DateTimeFormat('ru-RU', {
@@ -91,97 +98,98 @@ let clockTimer: ReturnType<typeof setInterval> | undefined;
 let healthTimer: ReturnType<typeof setInterval> | undefined;
 let serviceTimer: ReturnType<typeof setInterval> | undefined;
 let audioContext: AudioContext | undefined;
-let lastClosedSignalAt = 0
+let lastClosedSignalAt = 0;
 let scanning = false;
 let serviceRequestInProgress = false;
 let isMounted = false;
 
-// Подготавливаем аудио на реальном вводе клавиатуры — браузер может блокировать
-// автоматическое воспроизведение до пользовательского действия.
+// Значения живут только до перезапуска фронтенда.
+// Номер для сравнения нормализуем так же, как при поиске карты в NestJS.
+const recentCardAttempts = new Map<string, number>();
+const cardsInFlight = new Set<string>();
+
+function normalizeCardKey(value: string): string {
+  return value.trim().replace(/^0+(?=\d)/, '');
+}
+
+function isRepeatScan(value: string): boolean {
+  const key = normalizeCardKey(value);
+  if (cardsInFlight.has(key)) return true;
+  const last = recentCardAttempts.get(key);
+  return last !== undefined && Date.now() - last < CARD_COOLDOWN_MS;
+}
+
+function rememberScan(value: string): void {
+  const key = normalizeCardKey(value);
+  // Ограничиваем размер таблицы, чтобы терминал мог работать неделями.
+  recentCardAttempts.delete(key);
+  recentCardAttempts.set(key, Date.now());
+  if (recentCardAttempts.size > 200) {
+    const oldest = recentCardAttempts.keys().next().value;
+    if (oldest !== undefined) recentCardAttempts.delete(oldest);
+  }
+}
+
+// Два отчётливых звуковых сигнала без MP3/WAV:
+// подтверждённое питание — два высоких коротких писка, отказ — два низких.
+// Отсутствие подтверждения — три нейтральных предупреждающих писка.
+// Звук запускается только по результату регистрации, не при запросах /health или /food/status.
 type SoundKind = 'accepted' | 'rejected' | 'uncertain';
 
-function getAudioContext(): AudioContext | null {
+// Вызываем при вводе карты или нажатии кнопки — Electron/Chromium
+// может запретить Web Audio до первого пользовательского действия.
+function prepareAudio() {
   try {
-    if (!audioContext) {
-      audioContext = new AudioContext();
-    }
+    audioContext ??= new AudioContext();
     if (audioContext.state === 'suspended') {
       void audioContext.resume().catch(() => undefined);
     }
-    return audioContext;
   } catch {
-    return null;
+    // Терминал остаётся работоспособным даже без аудиоустройства.
   }
 }
 
-function prepareAudio() {
-  getAudioContext();
-}
+function playSound(kind: SoundKind) {
+  const ctx = audioContext;
+  if (!ctx || ctx.state !== 'running') return;
 
-async function playSound(kind: SoundKind) {
-  const ctx = getAudioContext();
-  if (!ctx) return;
+  // Фиксируем уже проверенный AudioContext для вложенной функции tone().
+  // Иначе vue-tsc считает, что замкнутый ctx может быть undefined.
+  const soundContext: AudioContext = ctx;
 
-  if (ctx.state === 'suspended') {
-    try {
-      await ctx.resume();
-    } catch {
-      return;
-    }
-  }
-
-  if (ctx.state !== 'running') return;
-
-  function tone(
-    offset: number,
-    duration: number,
-    frequency: number,
-    volume: number,
-    wave: OscillatorType
-  ) {
-    if (!ctx) return;
-    const start = ctx.currentTime + 0.015 + offset;
-    const fadeOutStart = Math.max(start + 0.015, start + duration - 0.03);
-
-    const oscillator = ctx.createOscillator();
-    const gain = ctx.createGain();
-
+  function tone(offset: number, duration: number, frequency: number, volume: number, wave: OscillatorType) {
+    const at = soundContext.currentTime + 0.015 + offset;
+    const oscillator = soundContext.createOscillator();
+    const envelope = soundContext.createGain();
     oscillator.type = wave;
-    oscillator.frequency.setValueAtTime(frequency, start);
-
-    gain.gain.setValueAtTime(0.0001, start);
-    gain.gain.exponentialRampToValueAtTime(volume, start + 0.012);
-    gain.gain.setValueAtTime(volume, fadeOutStart);
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
-
-    oscillator.connect(gain);
-    gain.connect(ctx.destination);
-
-    oscillator.start(start);
-    oscillator.stop(start + duration + 0.01);
+    oscillator.frequency.setValueAtTime(frequency, at);
+    // Плавные фронты без щелчков, небольшая громкость для помещения столовой.
+    envelope.gain.setValueAtTime(0.0001, at);
+    envelope.gain.exponentialRampToValueAtTime(volume, at + 0.012);
+    envelope.gain.setValueAtTime(volume, at + duration - 0.03);
+    envelope.gain.exponentialRampToValueAtTime(0.0001, at + duration);
+    oscillator.connect(envelope);
+    envelope.connect(soundContext.destination);
+    oscillator.start(at);
+    oscillator.stop(at + duration + 0.01);
   }
 
   try {
-    switch (kind) {
-      case 'accepted':
-        tone(0, 0.10, 880, 0.25, 'sine');
-        tone(0.16, 0.13, 1175, 0.30, 'sine');
-        break;
-      case 'rejected':
-        tone(0, 0.17, 350, 0.30, 'triangle');
-        tone(0.23, 0.20, 260, 0.35, 'triangle');
-        break;
-      case 'uncertain':
-        tone(0, 0.10, 540, 0.25, 'sine');
-        tone(0.16, 0.10, 540, 0.25, 'sine');
-        tone(0.32, 0.10, 540, 0.25, 'sine');
-        break;
+    if (kind === 'accepted') {
+      tone(0, 0.10, 880, 0.065, 'sine');
+      tone(0.16, 0.13, 1175, 0.065, 'sine');
+    } else if (kind === 'rejected') {
+      tone(0, 0.17, 350, 0.075, 'triangle');
+      tone(0.23, 0.20, 260, 0.075, 'triangle');
+    } else {
+      tone(0, 0.10, 540, 0.05, 'sine');
+      tone(0.16, 0.10, 540, 0.05, 'sine');
+      tone(0.32, 0.10, 540, 0.05, 'sine');
     }
   } catch {
-    // Игнорируем ошибки воспроизведения
+    // Сбой воспроизведения не должен влиять на сохранение данных в Firebird.
   }
 }
-
 
 // Не затираем сообщения об успехе или ошибке фоновым опросом расписания.
 function syncIdleScreen() {
@@ -207,9 +215,16 @@ async function checkHealth() {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2500);
     try {
-      const response = await fetch(`${API_URL}/firebird/health`, {
+      // Поддерживаем оба варианта маршрута из наших сборок NestJS.
+      // Исходный FirebirdController использует /firebird/health.
+      let response = await fetch(`${API_URL}/firebird/health`, {
         signal: controller.signal, cache: 'no-store',
       });
+      if (response.status === 404) {
+        response = await fetch(`${API_URL}/health`, {
+          signal: controller.signal, cache: 'no-store',
+        });
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload: unknown = await response.json();
       // Предполагаем { status: 'ok' } от эндпоинта, проверяющего сам Firebird.
@@ -257,13 +272,13 @@ async function checkServiceStatus() {
   }
 }
 
-async function register(tabnum: string) {
+async function register(cardNumber: string) {
   if (scanning) return;
   if (serviceState.value !== 'open') {
     syncIdleScreen();
     return;
   }
-  const cleaned = tabnum.trim();
+  const cleaned = cardNumber.trim();
   if (!/^\d{1,32}$/.test(cleaned)) {
     phase.value = 'error';
     statusDetail.value = 'Некорректный номер карты';
@@ -271,6 +286,12 @@ async function register(tabnum: string) {
     scheduleIdle();
     return;
   }
+
+  // Не меняем экран, счётчик и не издаём сигнал при повторном сканировании.
+  if (isRepeatScan(cleaned)) return;
+
+  const cardKey = normalizeCardKey(cleaned);
+  cardsInFlight.add(cardKey);
   scanning = true;
   clearTimeout(resetTimer);
   phase.value = 'loading';
@@ -292,6 +313,13 @@ async function register(tabnum: string) {
       });
     } finally { clearTimeout(timeout); }
 
+    // Бэкенд может отклонять дубли как HTTP 409.
+    // Такое событие не считается новой выдачей питания и не должно пищать.
+    if (response.status === 409) {
+      phase.value = 'idle';
+      syncIdleScreen();
+      return;
+    }
     if (response.status === 403) {
       serviceState.value = 'closed';
       activePeriod.value = null;
@@ -306,7 +334,6 @@ async function register(tabnum: string) {
     }
     if (!response.ok) {
       let message = `Сервер ответил: ${response.status}`;
-      if (response.status === 409) message = 'Питание уже зарегистрировано';
       if (response.status === 503) message = 'Сервер временно недоступен';
       phase.value = 'error';
       statusDetail.value = message;
@@ -314,21 +341,36 @@ async function register(tabnum: string) {
       return;
     }
     const data = await response.json() as RegisterResponse;
+    // Допускаем также HTTP 200 { success: false, duplicate: true }.
+    if (data.duplicate === true) {
+      phase.value = 'idle';
+      syncIdleScreen();
+      return;
+    }
     if (data.success !== true || typeof data.user?.fio !== 'string') {
-      throw new Error('Некорректный ответ сервера');
+        phase.value = 'error';
+        statusDetail.value = 'Сервер вернул некорректный результат';
+        playSound('rejected');
+        return;
     }
     employee.value = data.user;
     registeredAt.value = data.registeredAt ?? null;
     phase.value = 'success';
     health.value = 'online';
+    // Увеличиваем счётчик только после подтверждения успешного INSERT сервером.
     acceptedCount.value += 1;
     playSound('accepted');
   } catch {
+    // Не знаем, выполнил ли сервер COMMIT до обрыва соединения.
     phase.value = 'unknown';
     statusDetail.value = 'Нет подтверждения от сервера. Не прикладывайте карту повторно без проверки.';
     void checkHealth();
     playSound('uncertain');
   } finally {
+    // Защита действует и после ответа: повторные коды от считывателя
+    // в следующие пять секунд не создадут ещё один POST.
+    cardsInFlight.delete(cardKey);
+    rememberScan(cardKey);
     scanning = false;
     scheduleIdle();
   }
@@ -338,23 +380,22 @@ function submitBuffer() {
   clearTimeout(scanTimer);
   const value = buffer;
   buffer = '';
+  if (!value) return;
+
   if (serviceState.value !== 'open') {
-    const time = Date.now()
-
-    if(time - lastClosedSignalAt > 800) {
-      playSound(
-        serviceState.value === 'closed'
-        ? 'rejected'
-        : 'uncertain',
-      )
-      lastClosedSignalAt = time
+    // Вне периода тоже игнорируем повторы одной карты без дополнительных писков.
+    if (isRepeatScan(value)) return;
+    rememberScan(value);
+    const time = Date.now();
+    if (time - lastClosedSignalAt > 800) {
+      playSound('rejected');
+      lastClosedSignalAt = time;
     }
-
-    syncIdleScreen()
-    return
+    syncIdleScreen();
+    return;
   }
 
-  void register(value)
+  void register(value);
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -373,11 +414,12 @@ function onKeydown(event: KeyboardEvent) {
   }
   if (!/^\d$/.test(event.key)) return;
   event.preventDefault();
-  // Не принимаем сканирование при закрытом/неизвестном расписании.
+  // При закрытом обслуживании собираем только идентификатор карты:
+  // после завершения сканирования дадим один сигнал отказа, но POST не отправим.
   if (scanning) {
-    buffer = ''
-    clearTimeout(scanTimer)
-    return
+    buffer = '';
+    clearTimeout(scanTimer);
+    return;
   }
   const time = performance.now();
   if (time - lastKeyTime > 400) buffer = '';
@@ -417,7 +459,7 @@ onUnmounted(() => {
     <div class="corner-accent" aria-hidden="true"></div>
     <header class="topbar">
       <div class="brand-symbol" aria-label="Терминал питания"><Utensils :size="26" :stroke-width="2.5" /></div>
-      <div class="session-counter" role="status" aria-live="polite" aria-label="Количество зарегистрированных питаний">
+      <div class="session-counter" role="status" aria-live="polite" aria-label="Количество зарегистрированных питаний с момента запуска">
         <div class="session-counter-icon" aria-hidden="true"><CheckCircle2 :size="25" :stroke-width="2" /></div>
         <div class="session-counter-label">
           <span>Выдано питаний</span>
@@ -463,7 +505,7 @@ onUnmounted(() => {
 
     <form v-if="debugMode" class="debug-panel" @submit.prevent="prepareAudio(); register(debugTabnum)">
       <label for="debug-tab">Тестовый ввод (только ?debug=1)</label>
-      <input id="debug-tab" v-model="debugTabnum" type="text" inputmode="numeric" placeholder="Табельный номер" />
+      <input id="debug-tab" v-model="debugTabnum" type="text" inputmode="numeric" placeholder="Номер карты" />
       <button type="submit" :disabled="scanning || serviceState !== 'open'">Отправить</button>
     </form>
   </div>
